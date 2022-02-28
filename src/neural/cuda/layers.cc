@@ -1252,6 +1252,29 @@ AttentionPolicyHead<DataType>::EncoderWeights::EncoderWeights(
   allocAndUpload<DataType>(&mha_v_w, cpu_weights.mha.v_w, scratch);
   allocAndUpload<DataType>(&mha_v_b, cpu_weights.mha.v_b, scratch);
 
+  // big allocation to hold qkv weights one after the other
+  {
+    size_t elements = cpu_weights.mha.q_w.size();
+    size_t size = elements * sizeof(DataType) * 3;
+    ReportCUDAErrors(cudaMalloc(&mha_qkv_w, size));
+    ReportCUDAErrors(cudaMemcpy(mha_qkv_w, mha_q_w, size / 3, 
+                                cudaMemcpyDeviceToDevice));
+    ReportCUDAErrors(cudaMemcpy(mha_qkv_w + elements, mha_k_w, size / 3,
+                                cudaMemcpyDeviceToDevice));
+    ReportCUDAErrors(cudaMemcpy(mha_qkv_w + elements * 2, mha_v_w, size / 3,
+                                cudaMemcpyDeviceToDevice));
+
+    elements = cpu_weights.mha.q_b.size();
+    size = elements * sizeof(DataType) * 3;
+    ReportCUDAErrors(cudaMalloc(&mha_qkv_b, size));
+    ReportCUDAErrors(
+        cudaMemcpy(mha_qkv_b, mha_q_b, size / 3, cudaMemcpyDeviceToDevice));
+    ReportCUDAErrors(cudaMemcpy(mha_qkv_b + elements, mha_k_b, size / 3,
+                                cudaMemcpyDeviceToDevice));
+    ReportCUDAErrors(cudaMemcpy(mha_qkv_b + elements * 2, mha_v_b, size / 3,
+                                cudaMemcpyDeviceToDevice));
+  }
+
   allocAndUpload<DataType>(&mha_dense_w, cpu_weights.mha.dense_w, scratch);
   allocAndUpload<DataType>(&mha_dense_b, cpu_weights.mha.dense_b, scratch);
 
@@ -1338,8 +1361,8 @@ void AttentionPolicyHead<DataType>::Eval(
     cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)ip_pol_w_, num_inputs,
                 scratch1, num_inputs, 0.0f, scratch0, num_outputs);
-    addVectors(scratch0, (DataType*)ip_pol_b_, scratch0, num_outputs * batch,
-               num_outputs, num_outputs * batch, SELU, stream);
+    addBiasBatched(scratch0, scratch0, ip_pol_b_, 1, batch, num_outputs, SELU,
+                   stream);
   }
 
   // 2. Encoder layers
@@ -1348,43 +1371,26 @@ void AttentionPolicyHead<DataType>::Eval(
     const int d_model = enc.mha_q_size_;
     const int depth = d_model / encoder_heads_;
 
-    // MHA q (scratch1)
-    {
-      const int num_inputs = embedding_op_size_;
-      const int num_outputs = d_model;
-      const int batch = N * 64;
-      cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                  num_inputs, 1.0f, (const DataType*)enc.mha_q_w, num_inputs,
-                  scratch0, num_inputs, 0.0f, scratch1, num_outputs);
-      addVectors(scratch1, (DataType*)enc.mha_q_b, scratch1,
-                 num_outputs * batch, num_outputs, num_outputs * batch, NONE,
-                 stream);
-    }
+    DataType* mha_q;
+    DataType* mha_k;
+    DataType* mha_v;
 
-    // MHA k (scratch2)
     {
       const int num_inputs = embedding_op_size_;
       const int num_outputs = d_model;
       const int batch = N * 64;
-      cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                  num_inputs, 1.0f, (const DataType*)enc.mha_k_w, num_inputs,
-                  scratch0, num_inputs, 0.0f, scratch2, num_outputs);
-      addVectors(scratch2, (DataType*)enc.mha_k_b, scratch2,
-                 num_outputs * batch, num_outputs, num_outputs * batch, NONE,
-                 stream);
-    }
 
-    // MHA v (scratch3)
-    {
-      const int num_inputs = embedding_op_size_;
-      const int num_outputs = d_model;
-      const int batch = N * 64;
-      cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                  num_inputs, 1.0f, (const DataType*)enc.mha_v_w, num_inputs,
-                  scratch0, num_inputs, 0.0f, scratch3, num_outputs);
-      addVectors(scratch3, (DataType*)enc.mha_v_b, scratch3,
-                 num_outputs * batch, num_outputs, num_outputs * batch, NONE,
-                 stream);
+      mha_q = output;
+      mha_k = mha_q + num_outputs * batch;
+      mha_v = mha_k + num_outputs * batch;
+
+      cublasXGemmStridedBatched<DataType>(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs,
+          1.0f, enc.mha_qkv_w, num_inputs, num_inputs * num_outputs, scratch0,
+          num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * batch, 3);
+
+      addBiasBatched<DataType>(mha_q, mha_q, enc.mha_qkv_b, 3, batch,
+                               num_outputs, NONE, stream);
     }
 
     // Apply split_heads() to q, k and v
@@ -1418,11 +1424,11 @@ void AttentionPolicyHead<DataType>::Eval(
           depth /*K*/,      // A/B, and M/N are swapped for row-major to col-major
                             // transform
           factor,           // to handle "/ tf.math.sqrt(dk)"
-          scratch2 + offset /*A*/,
+          mha_k + offset /*A*/,
           d_model /*LDA*/,  // (d_model = depth * encoder_heads_) to skip over
                             // other "depth" slices / heads
           64 * d_model,     /*strideA*/
-          scratch1 + offset /*B*/,
+          mha_q + offset /*B*/,
           d_model /*LDB*/,  // to skip over other other "depth" slices / heads
           64 * d_model,     /*strideB*/
           0.0f,
@@ -1441,7 +1447,7 @@ void AttentionPolicyHead<DataType>::Eval(
       int weightsOffset = i * N * 64 * 64;
       cublasXGemmStridedBatched<DataType>(
           cublas, CUBLAS_OP_N, CUBLAS_OP_N, depth /*M*/, 64 /*N*/, 64 /*K*/,
-          1.0f, scratch3 + offset /*A*/,  // "v" matrix
+          1.0f, mha_v + offset /*A*/,  // "v" matrix
           d_model /*LDA*/,  // to skip over other "depth" slices / heads
           64 * d_model,     /*strideA*/
           scratch4 + weightsOffset /*B*/, 64 /*LDB*/, 64 * 64, /*strideB*/
@@ -1458,15 +1464,13 @@ void AttentionPolicyHead<DataType>::Eval(
                   num_inputs, 1.0f, (const DataType*)enc.mha_dense_w,
                   num_inputs, scratch1, num_inputs, 0.0f, scratch2,
                   num_outputs);
-      addVectors(scratch2, (DataType*)enc.mha_dense_b, scratch2,
-                 num_outputs * batch, num_outputs, num_outputs * batch, NONE,
-                 stream);
     }
 
-    // LN1: skip connection and layer normilization
+    // LN1: skip connection and layer normalization (also bias add of prev gemm)
     // scratch2/scratch0 -> scratch3
-    LayerNorm(N * 64, embedding_op_size_, scratch3, scratch2, scratch0,
-              enc.ln1_gammas, enc.ln1_betas, 1e-6, stream);
+    LayerNorm<DataType>(N * 64, embedding_op_size_, scratch3, scratch2,
+                        enc.mha_dense_b, scratch0, enc.ln1_gammas,
+                        enc.ln1_betas, 1e-6, stream);
 
     // #FFN dense 1, scratch3 -> scratch1
     const int encoder_dff = enc.ffn_dense1_size_;
@@ -1478,9 +1482,8 @@ void AttentionPolicyHead<DataType>::Eval(
                   num_inputs, 1.0f, (const DataType*)enc.ffn_dense1_w,
                   num_inputs, scratch3, num_inputs, 0.0f, scratch1,
                   num_outputs);
-      addVectors(scratch1, (DataType*)enc.ffn_dense1_b, scratch1,
-                 num_outputs * batch, num_outputs, num_outputs * batch, SELU,
-                 stream);
+      addBiasBatched(scratch1, scratch1, enc.ffn_dense1_b, 1, batch,
+                     num_outputs, SELU, stream);
     }
 
     // #FFN dense 2, scratch1 -> scratch2
@@ -1492,15 +1495,14 @@ void AttentionPolicyHead<DataType>::Eval(
                   num_inputs, 1.0f, (const DataType*)enc.ffn_dense2_w,
                   num_inputs, scratch1, num_inputs, 0.0f, scratch2,
                   num_outputs);
-      addVectors(scratch2, (DataType*)enc.ffn_dense2_b, scratch2,
-                 num_outputs * batch, num_outputs, num_outputs * batch, NONE,
-                 stream);
     }
 
-    // LN2: skip connection and layer normilization
+    // LN2: skip connection and layer normilization (also bias add of prev gemm)
     // scratch2/scratch3 -> scratch0
-    LayerNorm(N * 64, embedding_op_size_, scratch0, scratch2, scratch3,
-              enc.ln2_gammas, enc.ln2_betas, 1e-6, stream);
+    LayerNorm<DataType>(N * 64, embedding_op_size_, scratch0, scratch2,
+                        enc.ffn_dense2_b, scratch3, enc.ln2_gammas,
+                        enc.ln2_betas, 1e-6, stream);
+
 
   }  // End of encoder blocks
 
@@ -1512,8 +1514,8 @@ void AttentionPolicyHead<DataType>::Eval(
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, ip2_pol_w_, num_inputs, scratch0, num_inputs,
                 0.0f, scratch1, num_outputs);
-    addVectors(scratch1, ip2_pol_b_, scratch1, num_outputs * batch, num_outputs,
-               num_outputs * batch, NONE, stream);
+    addBiasBatched(scratch1, scratch1, ip2_pol_b_, 1, batch, num_outputs,
+                   NONE, stream);
   }
 
   // keys (policy/attention/wk) -> scratch 2
@@ -1524,8 +1526,8 @@ void AttentionPolicyHead<DataType>::Eval(
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, ip3_pol_w_, num_inputs, scratch0, num_inputs,
                 0.0f, scratch2, num_outputs);
-    addVectors(scratch2, ip3_pol_b_, scratch2, num_outputs * batch, num_outputs,
-               num_outputs * batch, NONE, stream);
+    addBiasBatched(scratch2, scratch2, ip3_pol_b_, 1, batch, num_outputs, NONE,
+                   stream);
   }
 
   // dk = tf.math.sqrt(tf.cast(tf.shape(keys)[-1], self.model_dtype))
@@ -1578,6 +1580,8 @@ template <typename DataType>AttentionPolicyHead<DataType>::EncoderWeights::~Enco
   ReportCUDAErrors(cudaFree(mha_k_b));
   ReportCUDAErrors(cudaFree(mha_v_w));
   ReportCUDAErrors(cudaFree(mha_v_b));
+  ReportCUDAErrors(cudaFree(mha_qkv_w));
+  ReportCUDAErrors(cudaFree(mha_qkv_b));
   ReportCUDAErrors(cudaFree(mha_dense_w));
   ReportCUDAErrors(cudaFree(mha_dense_b));
   ReportCUDAErrors(cudaFree(ln1_gammas));

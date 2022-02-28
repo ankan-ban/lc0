@@ -354,6 +354,7 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
     DataType *mha_q_w, *mha_q_b;
     DataType *mha_k_w, *mha_k_b;
     DataType *mha_v_w, *mha_v_b;
+    DataType *mha_qkv_w, *mha_qkv_b;
     DataType *mha_dense_w, *mha_dense_b;
 
     DataType *ln1_gammas, *ln1_betas;
