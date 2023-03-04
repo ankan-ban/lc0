@@ -27,8 +27,11 @@
 
 #pragma once
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <fstream>
 
 #include "chess/bitboard.h"
@@ -43,14 +46,39 @@ struct Opening {
   MoveList moves;
 };
 
+inline bool GzGetLine(gzFile file, std::string& line) {
+  bool flag = false;
+  char s[2000];
+  line.clear();
+  while (gzgets(file, s, sizeof(s))) {
+    flag = true;
+    line += s;
+    auto r = line.find_last_of('\n');
+    if (r != std::string::npos) {
+      line.erase(r);
+      break;
+    }
+  }
+  return flag;
+}
+
 class PgnReader {
  public:
   void AddPgnFile(const std::string& filepath) {
-    std::ifstream file(filepath);
+    const gzFile file = gzopen(filepath.c_str(), "r");
+    if (!file) {
+      throw Exception(errno == ENOENT ? "Opening book file not found."
+                                      : "Error opening opening book file.");
+    }
+
     std::string line;
     bool in_comment = false;
     bool started = false;
-    while (std::getline(file, line)) {
+    while (GzGetLine(file, line)) {
+      // Check if we have a UTF-8 BOM. If so, just ignore it.
+      // Only supposed to exist in the first line, but should not matter.
+      if (line.substr(0,3) == "\xEF\xBB\xBF") line = line.substr(3);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       // TODO: support line breaks in tags to ensure they are properly ignored.
       if (line.empty() || line[0] == '[') {
         if (started) {
@@ -65,12 +93,6 @@ class PgnReader {
         if (uc_line.find("[FEN \"", 0) == 0) {
           auto start_trimmed = line.substr(6);
           cur_startpos_ = start_trimmed.substr(0, start_trimmed.find('"'));
-          // Some 'opening books' omit the last 2 fields, so there is only 3
-          // space delimiters.
-          if (std::count(cur_startpos_.begin(), cur_startpos_.end(), ' ') ==
-              3) {
-            cur_startpos_ += " 0 1";
-          }
           cur_board_.SetFromFen(cur_startpos_);
         }
         continue;
@@ -138,6 +160,7 @@ class PgnReader {
     if (started) {
       Flush();
     }
+    gzclose(file);
   }
   std::vector<Opening> GetGames() const { return games_; }
   std::vector<Opening>&& ReleaseGames() { return std::move(games_); }
@@ -190,10 +213,10 @@ class PgnReader {
       BoardSquare king_sq(GetLowestBit(king_board.as_int()));
       if (san.size() > 4 && san[3] == '-' && san[4] == 'O') {
         m = Move(BoardSquare(0, king_sq.col()),
-                 BoardSquare(0, board.castlings().queenside_rook()));
+                 BoardSquare(0, board.castlings().our_queenside_rook()));
       } else {
         m = Move(BoardSquare(0, king_sq.col()),
-                 BoardSquare(0, board.castlings().kingside_rook()));
+                 BoardSquare(0, board.castlings().our_kingside_rook()));
       }
       return m;
     }

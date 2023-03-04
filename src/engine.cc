@@ -58,17 +58,27 @@ const OptionId kUciChess960{
     "Castling moves are encoded as \"king takes rook\"."};
 const OptionId kShowWDL{"show-wdl", "UCI_ShowWDL",
                         "Show win, draw and lose probability."};
+const OptionId kShowMovesleft{"show-movesleft", "UCI_ShowMovesLeft",
+                              "Show estimated moves left."};
 const OptionId kStrictUciTiming{"strict-uci-timing", "StrictTiming",
                                 "The UCI host compensates for lag, waits for "
                                 "the 'readyok' reply before sending 'go' and "
                                 "only then starts timing."};
+const OptionId kPreload{"preload", "",
+                        "Initialize backend and load net on engine startup."};
 
 MoveList StringsToMovelist(const std::vector<std::string>& moves,
                            const ChessBoard& board) {
   MoveList result;
-  result.reserve(moves.size());
-  for (const auto& move : moves) {
-    result.emplace_back(board.GetModernMove({move, board.flipped()}));
+  if (moves.size()) {
+    result.reserve(moves.size());
+    const auto legal_moves = board.GenerateLegalMoves();
+    const auto end = legal_moves.end();
+    for (const auto& move : moves) {
+      const auto m = board.GetModernMove({move, board.flipped()});
+      if (std::find(legal_moves.begin(), end, m) != end) result.emplace_back(m);
+    }
+    if (result.empty()) throw Exception("No legal searchmoves.");
   }
   return result;
 }
@@ -77,14 +87,16 @@ MoveList StringsToMovelist(const std::vector<std::string>& moves,
 
 EngineController::EngineController(std::unique_ptr<UciResponder> uci_responder,
                                    const OptionsDict& options)
-    : options_(options), uci_responder_(std::move(uci_responder)) {}
+    : options_(options),
+      uci_responder_(std::move(uci_responder)),
+      current_position_{ChessBoard::kStartposFen, {}} {}
 
 void EngineController::PopulateOptions(OptionsParser* options) {
   using namespace std::placeholders;
 
   NetworkFactory::PopulateOptions(options);
   options->Add<IntOption>(kThreadsOptionId, 1, 128) = kDefaultThreads;
-  options->Add<IntOption>(kNNCacheSizeId, 0, 999999999) = 200000;
+  options->Add<IntOption>(kNNCacheSizeId, 0, 999999999) = 2000000;
   SearchParams::Populate(options);
 
   options->Add<StringOption>(kSyzygyTablebaseId);
@@ -93,12 +105,15 @@ void EngineController::PopulateOptions(OptionsParser* options) {
   options->Add<BoolOption>(kPonderId) = true;
   options->Add<BoolOption>(kUciChess960) = false;
   options->Add<BoolOption>(kShowWDL) = false;
+  options->Add<BoolOption>(kShowMovesleft) = false;
 
   ConfigFile::PopulateOptions(options);
   PopulateTimeManagementOptions(RunType::kUci, options);
 
   options->Add<BoolOption>(kStrictUciTiming) = false;
   options->HideOption(kStrictUciTiming);
+
+  options->Add<BoolOption>(kPreload) = false;
 }
 
 void EngineController::ResetMoveTimer() {
@@ -117,9 +132,11 @@ void EngineController::UpdateFromUciOptions() {
     if (!syzygy_tb_->init(tb_paths)) {
       CERR << "Failed to load Syzygy tablebases!";
       syzygy_tb_ = nullptr;
-    } else {
-      tb_paths_ = tb_paths;
     }
+    tb_paths_ = tb_paths;
+  } else if (tb_paths.empty()) {
+    syzygy_tb_ = nullptr;
+    tb_paths_.clear();
   }
 
   // Network.
@@ -153,7 +170,7 @@ void EngineController::NewGame() {
   search_.reset();
   tree_.reset();
   CreateFreshTimeManager();
-  current_position_.reset();
+  current_position_ = {ChessBoard::kStartposFen, {}};
   UpdateFromUciOptions();
 }
 
@@ -165,6 +182,21 @@ void EngineController::SetPosition(const std::string& fen,
   SharedLock lock(busy_mutex_);
   current_position_ = CurrentPosition{fen, moves_str};
   search_.reset();
+}
+
+Position EngineController::ApplyPositionMoves() {
+  ChessBoard board;
+  int no_capture_ply;
+  int game_move;
+  board.SetFromFen(current_position_.fen, &no_capture_ply, &game_move);
+  int game_ply = 2 * game_move - (board.flipped() ? 1 : 2);
+  Position pos(board, no_capture_ply, game_ply);
+  for (std::string move_str: current_position_.moves) {
+    Move move(move_str);
+    if (pos.IsBlackToMove()) move.Mirror();
+    pos = Position(pos, move);
+  }
+  return pos;
 }
 
 void EngineController::SetupPosition(
@@ -235,19 +267,15 @@ void EngineController::Go(const GoParams& params) {
 
   // Setting up current position, now that it's known whether it's ponder or
   // not.
-  if (current_position_) {
-    if (params.ponder && !current_position_->moves.empty()) {
-      std::vector<std::string> moves(current_position_->moves);
-      std::string ponder_move = moves.back();
-      moves.pop_back();
-      SetupPosition(current_position_->fen, moves);
-      responder = std::make_unique<PonderResponseTransformer>(
-          std::move(responder), ponder_move);
-    } else {
-      SetupPosition(current_position_->fen, current_position_->moves);
-    }
-  } else if (!tree_) {
-    SetupPosition(ChessBoard::kStartposFen, {});
+  if (params.ponder && !current_position_.moves.empty()) {
+    std::vector<std::string> moves(current_position_.moves);
+    std::string ponder_move = moves.back();
+    moves.pop_back();
+    SetupPosition(current_position_.fen, moves);
+    responder = std::make_unique<PonderResponseTransformer>(
+        std::move(responder), ponder_move);
+  } else {
+    SetupPosition(current_position_.fen, current_position_.moves);
   }
 
   if (!options_.Get<bool>(kUciChess960)) {
@@ -259,6 +287,11 @@ void EngineController::Go(const GoParams& params) {
   if (!options_.Get<bool>(kShowWDL)) {
     // Strip WDL information from the response.
     responder = std::make_unique<WDLResponseFilter>(std::move(responder));
+  }
+
+  if (!options_.Get<bool>(kShowMovesleft)) {
+    // Strip movesleft information from the response.
+    responder = std::make_unique<MovesLeftResponseFilter>(std::move(responder));
   }
 
   auto stopper = time_manager_->GetStopper(params, *tree_.get());
@@ -294,9 +327,10 @@ EngineLoop::EngineLoop()
 }
 
 void EngineLoop::RunLoop() {
-  if (!ConfigFile::Init(&options_) || !options_.ProcessAllFlags()) return;
-  Logging::Get().SetFilename(
-      options_.GetOptionsDict().Get<std::string>(kLogFileId));
+  if (!ConfigFile::Init() || !options_.ProcessAllFlags()) return;
+  const auto options = options_.GetOptionsDict();
+  Logging::Get().SetFilename(options.Get<std::string>(kLogFileId));
+  if (options.Get<bool>(kPreload)) engine_.NewGame();
   UciLoop::RunLoop();
 }
 
@@ -326,10 +360,16 @@ void EngineLoop::CmdUciNewGame() { engine_.NewGame(); }
 void EngineLoop::CmdPosition(const std::string& position,
                              const std::vector<std::string>& moves) {
   std::string fen = position;
-  if (fen.empty()) fen = ChessBoard::kStartposFen;
+  if (fen.empty()) {
+    fen = ChessBoard::kStartposFen;
+  }
   engine_.SetPosition(fen, moves);
 }
 
+void EngineLoop::CmdFen() {
+  std::string fen = GetFen(engine_.ApplyPositionMoves());
+  return SendResponse(fen);
+}
 void EngineLoop::CmdGo(const GoParams& params) { engine_.Go(params); }
 
 void EngineLoop::CmdPonderHit() { engine_.PonderHit(); }

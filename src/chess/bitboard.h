@@ -65,7 +65,7 @@ class BoardSquare {
 
   // Checks whether coordinates are within 0..7.
   static bool IsValid(int row, int col) {
-    return row >= 0 && col >= 0 && row < 8 && col < 8;
+    return IsValidCoord(row) && IsValidCoord(col);
   }
 
   constexpr bool operator==(const BoardSquare& other) const {
@@ -93,6 +93,7 @@ class BitBoard {
   constexpr BitBoard(std::uint64_t board) : board_(board) {}
   BitBoard() = default;
   BitBoard(const BitBoard&) = default;
+  BitBoard& operator=(const BitBoard&) = default;
 
   std::uint64_t as_int() const { return board_; }
   void clear() { board_ = 0; }
@@ -259,7 +260,7 @@ class Move {
   uint16_t as_nn_index(int transform) const;
 
   explicit operator bool() const { return data_ != 0; }
-  bool operator==(const Move& other) { return data_ == other.data_; }
+  bool operator==(const Move& other) const { return data_ == other.data_; }
 
   void Mirror() { data_ ^= 0b111000111000; }
 

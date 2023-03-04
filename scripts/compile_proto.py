@@ -1,5 +1,30 @@
 #!/usr/bin/env python3
 
+#  This file is part of Leela Chess Zero.
+#  Copyright (C) 2020 The LCZero Authors
+#
+#  Leela Chess is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  Leela Chess is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+#
+#  Additional permission under GNU GPL version 3 section 7
+#
+#  If you modify this Program, or any covered work, by linking or
+#  combining it with NVIDIA Corporation's libraries from the NVIDIA CUDA
+#  Toolkit and the NVIDIA CUDA Deep Neural Network library (or a
+#  modified version of those libraries), containing parts covered by the
+#  terms of the respective license agreement, the licensors of this
+#  Program grant you additional permission to convey the resulting work.
+
 import argparse
 import os
 import re
@@ -43,7 +68,7 @@ RESERVED_WORDS = [
     'enum',
 ] + list(TYPES.keys())
 
-GRAMMAR = ([(x, x)
+GRAMMAR = ([(r'%s\b' % x, x)
             for x in RESERVED_WORDS] + [('\\' + x, x) for x in '=;{}.'] + [
                 (r'/\*.*?\*/', None),  # /* Comment */
                 (r'//.*?$', None),  # // Comment
@@ -128,13 +153,11 @@ def LookupType(name, stack):
     '''Looks up the (possibly qualified) from the innermost scope first.'''
     for y in stack:
         for x in y:
-            if not x.IsType():
-                continue
             if x.GetName() == name[0]:
                 if len(name) == 1:
                     return x.GetType()
                 else:
-                    return LookupType(name[1:], [x.GetObjects()])
+                    return LookupType(name[1:], [x.GetTypes()])
     raise ValueError("Cannot find type: %s." % '.'.join(name))
 
 
@@ -265,7 +288,7 @@ class ProtoFieldParser:
             val = 'val'
 
         if self.category == 'repeated':
-            return '%s_.push_back(%s)' % (name, val)
+            return '%s_.emplace_back(%s)' % (name, val)
         else:
             return 'set_%s(%s)' % (name, val)
 
@@ -280,15 +303,55 @@ class ProtoFieldParser:
             w.Write('has_%s_ = false;' % name)
             w.Write('%s_ = {};' % name)
 
+    def GenerateOutput(self, w):
+        fname = {
+            0: 'AppendVarInt',
+            1: 'AppendInt64',
+            2: 'AppendString',
+            5: 'AppendInt32'
+        }
+        tname = {
+            0: 'std::uint64_t',
+            1: 'std::uint64_t',
+            2: 'std::string_view',
+            5: 'std::uint32_t'
+        }
+        wire_id = self.type.GetWireType()
+        if self.category == 'repeated':
+            prefix = 'for (const auto& x : %s)' % (self.name.group(0) + '_')
+            name = 'x'
+        else:
+            name = self.name.group(0) + '_'
+            prefix = 'if (has_%s)' % (name)
+        if self.type.IsMessage():
+            name += '.OutputAsString()'
+        elif self.type.IsFloatType():
+            name = 'bit_cast<%s>(%s)' % (tname[wire_id], name)
+
+        w.Write('%s %s(%d, %s, &out);' %
+                (prefix, fname[wire_id], self.number, name))
+
     def GenerateFunctions(self, w):
         name = self.name.group(0)
         cpp_type = self.type.GetCppType()
+        var_cpp_type = self.type.GetVariableCppType()
         if self.category == 'repeated':
             if self.type.IsMessage():
                 w.Write("%s* add_%s() { return &%s_.emplace_back(); }" %
                         (cpp_type, name, name))
+            else:
+                w.Write("void add_%s(%s val) { %s_.emplace_back(val); }" %
+                        (name, cpp_type, name))
             w.Write("const std::vector<%s>& %s() const { return %s_; }" %
-                    (cpp_type, name, name))
+                    (var_cpp_type, name, name))
+            if self.type.IsMessage():
+                w.Write("const %s& %s(size_t idx) const { return %s_[idx]; }" %
+                        (cpp_type, name, name))
+            else:
+                w.Write("%s %s(size_t idx) const { return %s_[idx]; }" %
+                        (cpp_type, name, name))
+            w.Write("size_t %s_size() const { return %s_.size(); }" %
+                    (name, name))
         else:
             w.Write("bool has_%s() const { return has_%s_; }" % (name, name))
             if self.type.IsMessage():
@@ -355,6 +418,28 @@ class ProtoEnumParser:
             w.Write('%s = %d,' % (key, value))
         w.Unindent()
         w.Write('};')
+        # Static array of all possible enum values.
+        w.Write('static constexpr std::array<%s,%d> %s_AllValues = {' %
+                (self.name, len(self.values), self.name))
+        w.Indent()
+        for key, _ in self.values:
+            w.Write('%s,' % key)
+        w.Unindent()
+        w.Write('};')
+        # Static function to convert an enum value to its name.
+        w.Write('static std::string %s_Name(%s val) {' %
+                (self.name, self.name))
+        w.Indent()
+        w.Write('switch (val) {')
+        w.Indent()
+        for key, _ in self.values:
+            w.Write('case %s:' % key)
+            w.Write('  return "%s";' % key)
+        w.Unindent()
+        w.Write('};')
+        w.Write('return "%s(" + std::to_string(val) + ")";' % self.name)
+        w.Unindent()
+        w.Write('}')
 
 
 class ProtoMessageParser:
@@ -390,7 +475,7 @@ class ProtoMessageParser:
         return True
 
     def GetTypes(self):
-        return self.objects
+        return self.types
 
     def GetFieldsGruppedByWireType(self):
         type_to_fields = {}
@@ -429,6 +514,15 @@ class ProtoMessageParser:
         for x in self.fields:
             w.Write('')
             x.GenerateFunctions(w)
+        w.Write('')
+        w.Write('std::string OutputAsString() const override {')
+        w.Indent()
+        w.Write('std::string out;')
+        for x in sorted(self.fields, key=lambda x: x.number):
+            x.GenerateOutput(w)
+        w.Write('return out;')
+        w.Unindent()
+        w.Write('}')
         w.Write('')
         w.Write('void Clear() override {')
         w.Indent()

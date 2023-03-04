@@ -31,6 +31,7 @@
 
 #include <string>
 #include "version.inc"
+#include "build_id.h"
 
 std::uint32_t GetVersionInt(int major = LC0_VERSION_MAJOR,
                             int minor = LC0_VERSION_MINOR,
